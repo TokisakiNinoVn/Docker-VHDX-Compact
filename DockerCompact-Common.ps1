@@ -426,14 +426,65 @@ function Test-FileUnlocked {
     }
 }
 
+function Invoke-Native {
+    # Runs a program with a time limit, so a frozen Docker or WSL cannot
+    # hang the caller. While it waits, it reports progress every 15 s
+    # through Write-Step when -ProgressStep is given (the engine).
+    # Returns @{ TimedOut; ExitCode; Output (array of lines) }.
+    param(
+        [Parameter(Mandatory = $true)][string]$File,
+        [string]$Arguments = "",
+        [int]$TimeoutSeconds = 60,
+        [string]$ProgressStep,
+        [string]$Label
+    )
+
+    if (-not $Label) { $Label = "$([IO.Path]::GetFileNameWithoutExtension($File)) $Arguments".Trim() }
+    $psi = New-Object Diagnostics.ProcessStartInfo($File, $Arguments)
+    $psi.UseShellExecute = $false
+    $psi.CreateNoWindow = $true
+    $psi.RedirectStandardOutput = $true
+    $psi.RedirectStandardError = $true
+    $psi.StandardOutputEncoding = [Text.Encoding]::UTF8
+    $psi.StandardErrorEncoding = [Text.Encoding]::UTF8
+    $psi.EnvironmentVariables["WSL_UTF8"] = "1"
+    $p = [Diagnostics.Process]::Start($psi)
+    $outTask = $p.StandardOutput.ReadToEndAsync()
+    $errTask = $p.StandardError.ReadToEndAsync()
+
+    $watch = [Diagnostics.Stopwatch]::StartNew()
+    $nextNote = 15
+    $canReport = $ProgressStep -and (Get-Command Write-Step -ErrorAction SilentlyContinue)
+    while (-not $p.WaitForExit(1000)) {
+        $sec = [int]$watch.Elapsed.TotalSeconds
+        if ($sec -ge $TimeoutSeconds) {
+            # Kill the whole tree (docker.exe / wsl.exe may have children).
+            & taskkill.exe /PID $p.Id /T /F *> $null
+            try { if (-not $p.HasExited) { $p.Kill() } } catch { }
+            return @{ TimedOut = $true; ExitCode = $null; Output = @() }
+        }
+        if ($canReport -and $sec -ge $nextNote) {
+            Write-Step $ProgressStep running ("Waiting for {0} ({1}s of {2}s)..." -f $Label, $sec, $TimeoutSeconds)
+            $nextNote += 15
+        }
+    }
+    $p.WaitForExit()
+    $lines = @((($outTask.Result + "`n" + $errTask.Result) -split "\r?\n") |
+        ForEach-Object { $_ -replace "`0", "" } | Where-Object { $_.Trim() })
+    return @{ TimedOut = $false; ExitCode = $p.ExitCode; Output = $lines }
+}
+
 function Get-DockerDiskUsedBytes {
     # Space used by the ext4 filesystem inside the VHDX. Only call this while
     # Docker Desktop is running, or wsl.exe would boot the distro.
-    $out = @(& wsl.exe -d docker-desktop -u root -e df -B1 $script:DcDataMount 2>$null |
-        ForEach-Object { "$_" })
-    if ($LASTEXITCODE -ne 0 -or $out.Count -lt 2) { return $null }
+    # Returns $null when unknown, or "timeout" when WSL did not answer.
+    param([int]$TimeoutSeconds = 30)
 
-    $cols = ($out[-1].Trim() -split "\s+")
+    $r = Invoke-Native -File "wsl.exe" -Arguments "-d docker-desktop -u root -e df -B1 $script:DcDataMount" -TimeoutSeconds $TimeoutSeconds
+    if ($r.TimedOut) { return "timeout" }
+    if ($r.ExitCode -ne 0 -or $r.Output.Count -lt 2) { return $null }
+
+    $cols = ($r.Output[-1].Trim() -split "\s+")
     if ($cols.Count -ge 3 -and $cols[2] -match '^\d+$') { return [int64]$cols[2] }
     return $null
 }
@@ -549,7 +600,10 @@ function Get-VhdxInfo {
             catch { }
         }
 
-        if ($i.DockerRunning) { $i.UsedInside = Get-DockerDiskUsedBytes }
+        if ($i.DockerRunning) {
+            $used = Get-DockerDiskUsedBytes -TimeoutSeconds 20
+            if ($used -is [int64]) { $i.UsedInside = $used }
+        }
     }
 
     try {

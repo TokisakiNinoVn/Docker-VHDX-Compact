@@ -179,7 +179,9 @@ Docker Desktop mounts its data disk (ext4) **without** the `discard` option. Whe
 
 The VHDX can only shrink down to the data Docker still keeps. Preflight prints `docker system df` and the space used inside the disk, plus the most that can be reclaimed. If that number is small, free data first: tick **Deep prune** (`docker system prune -a` + `docker builder prune -a`: all unused images and all build cache; volumes are kept), or remove what you no longer need yourself.
 
-If a step fails it is marked red with the reason, later steps show *Not run*, and the script still tries to detach the VHDX and restart Docker. The window cannot be closed while a run is in progress, so DiskPart is never interrupted halfway.
+If a step fails it is marked red with the reason, later steps show *Not run*, and the script still tries to detach the VHDX and restart Docker. While a run is in progress, **Start compaction** becomes **Stop**: it ends the running step at once and starts Docker Desktop again if the run closed it. Stop is not available while DiskPart works on the VHDX (steps 7 to 9), and the window cannot be closed during a run, so DiskPart is never interrupted halfway.
+
+Docker and WSL commands have time limits (30 s for checks, 15 min for prune and fstrim, 90 s for `wsl --shutdown`, which is then force-stopped), so a frozen Docker or WSL can no longer hang a run. When Docker does not answer, prune and fstrim are skipped with a warning and compaction goes on. The most common cause is a full drive: when the drive that holds the VHDX has almost no free space, the VHDX cannot grow and Docker freezes. Preflight warns when less than 2 GB is free; compaction itself needs no free space.
 
 The cards at the top show the VHDX file size, the space it actually uses on disk, free space on `C:`, and the last recorded result. After a run they show the change compared with before.
 
