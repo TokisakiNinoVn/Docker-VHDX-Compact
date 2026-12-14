@@ -179,7 +179,9 @@ Docker Desktop mount ổ dữ liệu (ext4) **không** có tuỳ chọn `discard
 
 VHDX chỉ có thể nhỏ lại tới mức dữ liệu Docker còn giữ. Bước kiểm tra đầu tiên in `docker system df`, dung lượng đang dùng thật bên trong ổ và mức tối đa có thể thu hồi. Nếu con số đó nhỏ, hãy giải phóng dữ liệu trước: tick **Deep prune** (`docker system prune -a` + `docker builder prune -a`: mọi image không dùng và toàn bộ build cache; volume được giữ nguyên), hoặc tự xoá những gì không còn cần.
 
-Nếu một bước lỗi, bước đó được tô đỏ kèm lý do, các bước sau hiện *Not run*, và script vẫn cố detach VHDX rồi bật lại Docker. Không thể đóng cửa sổ khi đang chạy, nên DiskPart không bao giờ bị ngắt giữa chừng.
+Nếu một bước lỗi, bước đó được tô đỏ kèm lý do, các bước sau hiện *Not run*, và script vẫn cố detach VHDX rồi bật lại Docker. Trong lúc chạy, nút **Bắt đầu nén** chuyển thành **Dừng**: bước đang chạy bị ngắt ngay, và Docker Desktop được mở lại nếu lượt chạy đã đóng nó. Không dừng được khi DiskPart đang làm việc với VHDX (bước 7 đến 9), và không thể đóng cửa sổ khi đang chạy, nên DiskPart không bao giờ bị ngắt giữa chừng.
+
+Các lệnh Docker và WSL đều có giới hạn thời gian (30 giây cho các lệnh kiểm tra, 15 phút cho prune và fstrim, 90 giây cho `wsl --shutdown`, quá hạn thì dừng cưỡng bức), nên Docker hay WSL bị treo không còn làm kẹt cả lượt chạy. Khi Docker không phản hồi, prune và fstrim được bỏ qua kèm cảnh báo, rồi vẫn tiếp tục nén. Nguyên nhân thường gặp nhất là ổ đầy: khi ổ chứa VHDX gần hết chỗ, VHDX không phình ra được và Docker bị treo. Bước kiểm tra sẽ cảnh báo khi còn dưới 2 GB trống; bản thân việc nén không cần dung lượng trống.
 
 Các thẻ phía trên hiển thị kích thước file VHDX, dung lượng thật nó chiếm trên ổ, dung lượng trống của `C:` và kết quả lần chạy gần nhất. Sau mỗi lần chạy, thẻ hiển thị mức thay đổi so với trước.
 

@@ -64,6 +64,8 @@ $app = @{
     InfoBusy   = $false
     Update     = @{ State = "idle"; Version = $null; Release = $null }
     SyncStart  = $false
+    Stopping   = $false
+    DockerWas  = $false
 }
 
 $LangCodes = @("en", "vi")
@@ -508,6 +510,7 @@ function New-Button {
 }
 
 $btnStart    = New-Button $true 160
+$tip = New-Object Windows.Forms.ToolTip
 $btnClose    = New-Button $false 90
 $btnLogs     = New-Button $false 130
 $btnSchedule = New-Button $false 130
@@ -669,8 +672,8 @@ function Update-LastResult {
         if (-not $last) { return }
 
         $ok = $last.Status -eq "Success"
-        $cardResult.Value.Text = if ($ok) { T 'result.success' } else { T 'result.failed' }
-        $cardResult.Value.ForeColor = if ($ok) { $C.Done } else { $C.Failed }
+        $cardResult.Value.Text = if ($ok) { T 'result.success' } elseif ($last.Status -eq "Stopped") { T 'run.stopped' } else { T 'result.failed' }
+        $cardResult.Value.ForeColor = if ($ok) { $C.Done } elseif ($last.Status -eq "Stopped") { $C.Warn } else { $C.Failed }
         $src = if ($last.Source) { " ($($last.Source))" } else { "" }
         $cardResult.Detail.Text = "$($last.StartTime)$src"
     }
@@ -701,7 +704,7 @@ function Update-PathLabel {
     $lnkDefault.Visible = ($script:DcVhdxPath -ne $script:DcVhdxDefault)
     $lnkInfo.Enabled = $exists -and -not $app.InfoBusy -and -not $app.Process
 
-    if (-not $app.Process) { $btnStart.Enabled = $exists }
+    if (-not $app.Process) { Update-StartButton }
     $cardFree.Title.Text = (T 'card.free' (Get-VhdxDrive)).ToUpper()
 }
 
@@ -862,7 +865,7 @@ function Set-UiTexts {
     $chkPruneAll.Text = T 'chk.pruneAll'
     $chkKeep.Text = T 'chk.keep'
 
-    $btnStart.Text = T 'btn.start'
+    Update-StartButton
     $btnClose.Text = T 'btn.close'
     $btnLogs.Text = T 'btn.logs'
     $btnSchedule.Text = T 'btn.schedule'
@@ -892,8 +895,26 @@ $cmbLang.add_SelectedIndexChanged({
 # ------------------------------------------------------------
 # Engine output
 # ------------------------------------------------------------
+# DiskPart steps: stopping the engine there could leave the VHDX attached.
+$NoStopSteps = @("attach", "compact", "detach")
+
+function Update-StartButton {
+    if ($app.Process) {
+        $btnStart.Text = T 'btn.stop'
+        $locked = $app.Stopping -or ($app.Current -in $NoStopSteps)
+        $btnStart.Enabled = -not $locked
+        $btnStart.BackColor = if ($locked) { [Drawing.Color]::FromArgb(220, 160, 150) } else { $C.Failed }
+        $tip.SetToolTip($btnStart, $(if ($app.Current -in $NoStopSteps) { T 'run.stopLocked' } else { "" }))
+    }
+    else {
+        $btnStart.Text = T 'btn.start'
+        $btnStart.Enabled = Test-Path -LiteralPath $script:DcVhdxPath -PathType Leaf
+        $btnStart.BackColor = $C.Accent
+        $tip.SetToolTip($btnStart, "")
+    }
+}
+
 function Set-Busy([bool]$Busy) {
-    $btnStart.Enabled = (-not $Busy) -and (Test-Path -LiteralPath $script:DcVhdxPath -PathType Leaf)
     $btnSchedule.Enabled = -not $Busy
     $chkPrune.Enabled = -not $Busy
     $chkKeep.Enabled = -not $Busy
@@ -904,7 +925,7 @@ function Set-Busy([bool]$Busy) {
     $lnkInfo.Enabled = (-not $Busy) -and (-not $app.InfoBusy) -and (Test-Path -LiteralPath $script:DcVhdxPath -PathType Leaf)
     $chkStartup.Enabled = -not $Busy
     $lnkUpdate.Enabled = -not $Busy
-    $btnStart.BackColor = if ($Busy) { [Drawing.Color]::FromArgb(150, 170, 210) } else { $C.Accent }
+    Update-StartButton
 }
 
 function Invoke-EngineLine {
@@ -913,6 +934,7 @@ function Invoke-EngineLine {
     if ($Line -match '^##STEP\|([^|]+)\|([^|]+)\|(.*)$') {
         $id = $Matches[1]; $st = $Matches[2]; $msg = $Matches[3]
         Set-RowState -Id $id -State $st -Message $msg
+        Update-StartButton
 
         $idx = [array]::IndexOf(@($script:DcSteps.Id), $id) + 1
         if ($st -eq "running") {
@@ -966,6 +988,8 @@ function Start-Compaction {
     $app.ErrEof = $false
 
     $prune = [bool]$chkPrune.Checked
+    $app.Stopping = $false
+    $app.DockerWas = [bool](Get-Process -Name "Docker Desktop" -ErrorAction SilentlyContinue)
     $app.Run = Start-CompactRunLog -Source "UI" -Prune $prune
     Update-Stats $app.Run.Before
 
@@ -1002,7 +1026,25 @@ function Start-Compaction {
     $app.ErrTask = $app.Process.StandardError.ReadLineAsync()
     $app.Watch = [Diagnostics.Stopwatch]::StartNew()
     Set-Status 'run.starting' @() $C.Running
+    Update-StartButton
     $timer.Start()
+}
+
+function Stop-Compaction {
+    if (-not $app.Process -or $app.Stopping) { return }
+    if ($app.Current -in $NoStopSteps) {
+        [Windows.Forms.MessageBox]::Show((T 'run.stopLocked'), "Docker VHDX Compact", "OK", "Warning") | Out-Null
+        return
+    }
+    $a = [Windows.Forms.MessageBox]::Show((T 'run.stopConfirm'), "Docker VHDX Compact", "YesNo", "Warning")
+    if ($a -ne "Yes" -or -not $app.Process -or $app.Current -in $NoStopSteps) { return }
+
+    $app.Stopping = $true
+    Update-StartButton
+    Set-Status 'run.stopping' @() $C.Warn
+    Add-Log (T 'run.stopping') $C.LogAmber
+    # End the engine and everything it started (docker.exe, wsl.exe...).
+    & taskkill.exe /PID $app.Process.Id /T /F *> $null
 }
 
 function Read-EngineOutput {
@@ -1038,8 +1080,9 @@ function Complete-Run {
         }
     }
 
-    $ok = ($ExitCode -eq 0)
-    $status = if ($ok) { "Success" } else { "Failed" }
+    $ok = ($ExitCode -eq 0) -and -not $app.Stopping
+    $status = if ($ok) { "Success" } elseif ($app.Stopping) { "Stopped" } else { "Failed" }
+    if ($app.Stopping) { $ErrorMessage = T 'run.stopped' }
     if (-not $ok -and -not $ErrorMessage) {
         $ErrorMessage = if ($app.LastError) { $app.LastError } else { T 'run.exitCode' $ExitCode }
     }
@@ -1067,8 +1110,22 @@ function Complete-Run {
             $lblStatus.Text += $suffix
         }
     }
+    elseif ($app.Stopping) {
+        Set-Status 'run.stoppedStatus' @($elapsed) $C.Warn $Glyph.warn
+    }
     else {
         Set-Status 'run.failed' @($elapsed, $ErrorMessage) $C.Failed $Glyph.failed
+    }
+
+    # The engine was killed, so its own clean-up did not run: start Docker
+    # Desktop again if the run closed it.
+    if ($app.Stopping -and -not (Get-Process -Name "Docker Desktop" -ErrorAction SilentlyContinue) -and
+        ($app.DockerWas -or -not $chkKeep.Checked)) {
+        $dockerExe = Find-DockerDesktopExe
+        if ($dockerExe) {
+            Add-Log (T 'run.dockerRestart') $C.LogBlue
+            try { Start-Process -FilePath $dockerExe | Out-Null } catch { Add-Log $_.Exception.Message $C.LogRed }
+        }
     }
 
     Set-Sub 'run.logged' @($script:DcTxtLog)
@@ -1076,6 +1133,8 @@ function Complete-Run {
     Set-Busy $false
 
     if ($app.Process) { $app.Process.Dispose(); $app.Process = $null }
+    $app.Stopping = $false
+    Update-StartButton
     [Media.SystemSounds]::Asterisk.Play()
 }
 
@@ -1687,7 +1746,7 @@ $lnkInfo.add_LinkClicked({ Start-VhdxInfo })
 # ------------------------------------------------------------
 # Buttons / links
 # ------------------------------------------------------------
-$btnStart.add_Click({ Start-Compaction })
+$btnStart.add_Click({ if ($app.Process) { Stop-Compaction } else { Start-Compaction } })
 $btnClose.add_Click({ $form.Close() })
 $btnSchedule.add_Click({ Show-ScheduleDialog })
 
@@ -1795,6 +1854,12 @@ if ($SelfTest) {
     Write-VhdxInfo $info
     Write-Output ("SELFTEST info: max={0} type={1} inUse={2} docker={3}" -f (Format-Size $info.VirtualSize), $info.Type, $info.InUse, $info.DockerRunning)
     Write-Output "SELFTEST startup task: $([bool](Get-DcStartupTask)) installed: $script:DcIsInstalled"
+    # Stop button: pretend the engine is running (this process stands in).
+    $app.Process = Get-Process -Id $PID
+    Update-StartButton
+    Write-Output "SELFTEST stop at compact: text=$($btnStart.Text) enabled=$($btnStart.Enabled)"
+    $app.Current = "preflight"; Update-StartButton
+    Write-Output "SELFTEST stop at preflight: text=$($btnStart.Text) enabled=$($btnStart.Enabled)"
     $app.Update.Version = "9.9.9"
     Set-UpdateState "available"
     Write-Output "SELFTEST update link: $($lnkUpdate.Text)"
@@ -1814,8 +1879,10 @@ if ($SelfTest) {
         else {
             Save-WindowShot $form $Screenshot
         }
+        $app.Process = $null
         $form.Close()
     }
+    $app.Process = $null
     $dd.Form.Dispose()
     exit 0
 }

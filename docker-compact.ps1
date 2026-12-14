@@ -169,12 +169,29 @@ function Wait-FileUnlocked {
 # fstrim runs. Without it, "compact vdisk" has nothing to reclaim.
 $script:DataMount = $script:DcDataMount
 
+# Time limits for Docker / WSL calls. A full drive (the VHDX cannot grow)
+# or a stuck WSL service makes them hang instead of failing.
+$script:QuickTimeout = 30        # docker info / system df, wsl df
+$script:LongTimeout  = 15 * 60   # prune, fstrim
+$script:DockerStuck  = $false    # set when Docker/WSL stopped answering
+
+function Write-CmdOutput {
+    # Prints captured command output the way the engine always has.
+    param($Lines)
+    $Lines | ForEach-Object { Write-Host "    $_" -ForegroundColor DarkGray }
+}
+
 function Invoke-DockerFsTrim {
     # Returns trimmed bytes (or 0 when the output could not be parsed); throws on failure.
-    $out = @(& wsl.exe -d docker-desktop -u root -e /sbin/fstrim -v $script:DataMount 2>&1 |
-        ForEach-Object { "$_" })
-    $code = $LASTEXITCODE
-    $out | Where-Object { $_.Trim() } | ForEach-Object { Write-Host "    $_" -ForegroundColor DarkGray }
+    $r = Invoke-Native -File "wsl.exe" -Arguments "-d docker-desktop -u root -e /sbin/fstrim -v $script:DataMount" `
+        -TimeoutSeconds $script:LongTimeout -ProgressStep trim -Label "fstrim"
+    if ($r.TimedOut) {
+        $script:DockerStuck = $true
+        throw "fstrim did not finish in $([int]($script:LongTimeout / 60)) minutes"
+    }
+    $out = $r.Output
+    $code = $r.ExitCode
+    Write-CmdOutput $out
 
     if ($code -ne 0) {
         throw "fstrim failed (exit code $code): $(($out | Select-Object -Last 1))"
@@ -187,8 +204,50 @@ function Invoke-DockerFsTrim {
 
 
 function Get-DockerDesktopProcesses {
-    Get-Process -Name "Docker Desktop", "com.docker.backend", "com.docker.build" `
-        -ErrorAction SilentlyContinue
+    # Docker Desktop plus all its helpers (com.docker.backend, .build,
+    # .dev-envs, .extensions, vpnkit...), any of which can keep WSL busy.
+    Get-Process -ErrorAction SilentlyContinue | Where-Object {
+        $_.Name -like "Docker Desktop*" -or $_.Name -like "com.docker.*" -or $_.Name -like "vpnkit*"
+    }
+}
+
+function Invoke-Wsl {
+    param([string]$Arguments, [int]$TimeoutSeconds, [string]$StepId = "wsl-shutdown")
+    Invoke-Native -File "wsl.exe" -Arguments $Arguments -TimeoutSeconds $TimeoutSeconds `
+        -ProgressStep $StepId -Label "wsl $Arguments"
+}
+
+function Invoke-Docker {
+    # docker.exe with a time limit; prints its output. Marks Docker as
+    # stuck when it does not answer in time.
+    param([string]$Arguments, [int]$TimeoutSeconds, [string]$StepId)
+    $r = Invoke-Native -File "docker.exe" -Arguments $Arguments -TimeoutSeconds $TimeoutSeconds `
+        -ProgressStep $StepId -Label "docker $Arguments"
+    if ($r.TimedOut) { $script:DockerStuck = $true }
+    else { Write-CmdOutput $r.Output }
+    return $r
+}
+
+function Stop-WslForcibly {
+    # Last resort when "wsl --shutdown" hangs: end WSL's own processes and
+    # the service that runs the WSL 2 virtual machine. Windows starts the
+    # service again the next time WSL is used.
+    Get-Process -Name "wsl", "wslhost", "wslrelay" -ErrorAction SilentlyContinue |
+        Stop-Process -Force -ErrorAction SilentlyContinue
+
+    $svc = Get-CimInstance Win32_Service -Filter "Name='WslService'" -ErrorAction SilentlyContinue
+    if ($svc -and $svc.ProcessId -gt 0) {
+        # WslService (Store WSL) has its own process, wslservice.exe.
+        Stop-Process -Id $svc.ProcessId -Force -ErrorAction SilentlyContinue
+        Write-Host "    Stopped WslService (pid $($svc.ProcessId))" -ForegroundColor DarkGray
+    }
+    $lxss = Get-Service -Name "LxssManager" -ErrorAction SilentlyContinue
+    if ($lxss -and $lxss.Status -ne "Stopped") {
+        # Inbox WSL: ask the service to stop without blocking on it.
+        & sc.exe stop LxssManager *> $null
+        Write-Host "    Asked LxssManager to stop" -ForegroundColor DarkGray
+    }
+    Start-Sleep -Seconds 5
 }
 
 
@@ -214,52 +273,75 @@ try {
     $snap = Get-DiskSnapshot
     $script:BeforeSnap = $snap
     $usedText = ""
+    $drive = $vhd.Substring(0, 2)
+
+    # A full drive is the usual reason Docker and WSL freeze: the VHDX
+    # cannot grow, so the Linux side blocks on every write.
+    if ($null -ne $snap.CFreeGiB -and $snap.CFreeGiB -lt 2) {
+        Write-Host ("HINT: {0} has only {1:N2} GB free. When the drive that holds the VHDX is full, Docker and WSL can freeze, so prune and fstrim may be skipped. Compaction itself needs no free space." -f $drive, $snap.CFreeGiB) -ForegroundColor Yellow
+    }
 
     if ($dockerWasRunning) {
-        $usedBytes = Get-DockerDiskUsedBytes
-        if ($null -ne $usedBytes) {
+        Write-Step preflight running "Measuring the data inside the VHDX..."
+        $usedBytes = Get-DockerDiskUsedBytes -TimeoutSeconds $script:QuickTimeout
+        if ($usedBytes -is [string]) {
+            $script:DockerStuck = $true
+            Write-Host "HINT: WSL did not answer in $($script:QuickTimeout) s; Docker/WSL look frozen. Prune and fstrim will be skipped." -ForegroundColor Yellow
+        }
+        elseif ($null -ne $usedBytes) {
             $usedGiB = [math]::Round($usedBytes / 1GB, 2)
             $maxGain = [math]::Max(0, [math]::Round($snap.VhdxOnDiskGiB - $usedGiB, 2))
             $usedText = ", data used inside {0} GiB (at most ~{1} GiB reclaimable)" -f $usedGiB, $maxGain
         }
 
-        & docker.exe system df 2>$null | ForEach-Object { Write-Host "    $_" -ForegroundColor DarkGray }
+        if (-not $script:DockerStuck) {
+            $r = Invoke-Docker -Arguments "system df" -TimeoutSeconds $script:QuickTimeout -StepId preflight
+            if ($r.TimedOut) {
+                Write-Host "HINT: docker system df did not answer in $($script:QuickTimeout) s; Docker looks frozen. Prune and fstrim will be skipped." -ForegroundColor Yellow
+            }
+        }
     }
 
     Write-Step preflight done ("VHDX {0} GiB (on disk {1} GiB), {4} free {2} GiB{3}" -f `
-        $snap.VhdxFileSizeGiB, $snap.VhdxOnDiskGiB, $snap.CFreeGiB, $usedText, $vhd.Substring(0, 2))
+        $snap.VhdxFileSizeGiB, $snap.VhdxOnDiskGiB, $snap.CFreeGiB, $usedText, $drive)
 
     # 2. Optional cleanup. Never prune unless -Prune was explicitly supplied.
-    if ($Prune) {
+    if ($Prune -and $script:DockerStuck) {
+        Write-Step prune warn "Docker is not responding, so prune was skipped"
+    }
+    elseif ($Prune) {
         Write-Step prune running "Checking Docker Engine..."
 
-        & docker.exe info *> $null
-        if ($LASTEXITCODE -ne 0) {
-            throw "Docker Engine is unavailable. Prune and compaction cancelled."
+        $r = Invoke-Native -File "docker.exe" -Arguments "info" -TimeoutSeconds $script:QuickTimeout -ProgressStep prune -Label "docker info"
+        if ($r.TimedOut) { $script:DockerStuck = $true }
+
+        $pruneFlags = if ($PruneAll) { "-a -f" } else { "-f" }
+        $pruneNote = $null
+        if ($r.TimedOut -or $r.ExitCode -ne 0) {
+            $pruneNote = "Docker Engine is not responding, so prune was skipped"
+        }
+        else {
+            foreach ($what in "system", "builder") {
+                Write-Step prune running "docker $what prune $pruneFlags"
+                $r = Invoke-Docker -Arguments "$what prune $pruneFlags" -TimeoutSeconds $script:LongTimeout -StepId prune
+                if ($r.TimedOut) { $pruneNote = "docker $what prune did not finish in $([int]($script:LongTimeout / 60)) minutes"; break }
+                if ($r.ExitCode -ne 0) { $pruneNote = "docker $what prune failed (exit code $($r.ExitCode))"; break }
+            }
         }
 
-        $pruneFlags = @(if ($PruneAll) { "-a", "-f" } else { "-f" })
-
-        Write-Step prune running "docker system prune $($pruneFlags -join ' ')"
-        & docker.exe system prune @pruneFlags 2>&1 | ForEach-Object { Write-Host "    $_" -ForegroundColor DarkGray }
-        if ($LASTEXITCODE -ne 0) {
-            throw "docker system prune failed. Compaction cancelled."
-        }
-
-        Write-Step prune running "docker builder prune $($pruneFlags -join ' ')"
-        & docker.exe builder prune @pruneFlags 2>&1 | ForEach-Object { Write-Host "    $_" -ForegroundColor DarkGray }
-        if ($LASTEXITCODE -ne 0) {
-            throw "docker builder prune failed. Compaction cancelled."
-        }
-
-        Write-Step prune done
+        # Prune only frees more space; compaction is still worth running.
+        if ($pruneNote) { Write-Step prune warn "$pruneNote - continuing with compaction" }
+        else { Write-Step prune done }
     }
     else {
         Write-Step prune skipped "Prune not requested"
     }
 
     # 3. Release free blocks inside the ext4 filesystem to the VHDX.
-    if ($dockerWasRunning) {
+    if ($dockerWasRunning -and $script:DockerStuck) {
+        Write-Step trim warn "Docker/WSL is not responding, so fstrim was skipped - compaction may reclaim little space"
+    }
+    elseif ($dockerWasRunning) {
         Write-Step trim running "fstrim $script:DataMount (can take a few minutes)..."
         try {
             $trimmed = Invoke-DockerFsTrim
@@ -297,14 +379,28 @@ try {
         Write-Step stop-docker done "Docker Desktop was not running"
     }
 
-    # 4. Shut down WSL.
+    # 4. Shut down WSL. "wsl --shutdown" can hang when the WSL service is
+    # stuck, so it gets a time limit and a forced fallback.
     Write-Step wsl-shutdown running
-    & wsl.exe --shutdown
-    if ($LASTEXITCODE -ne 0) {
-        throw "wsl --shutdown failed. Compaction cancelled."
+    $forced = $false
+    $r = Invoke-Wsl -Arguments "--shutdown" -TimeoutSeconds 90
+    if ($r.TimedOut) {
+        Write-Step wsl-shutdown running "wsl --shutdown did not finish in 90 s; stopping WSL forcibly..."
+        Write-Host "    wsl --shutdown hung for 90 s; force-stopping WSL" -ForegroundColor Yellow
+        Get-DockerDesktopProcesses | Stop-Process -Force -ErrorAction SilentlyContinue
+        Stop-WslForcibly
+        $forced = $true
+        $r = Invoke-Wsl -Arguments "--shutdown" -TimeoutSeconds 60
+        if ($r.TimedOut) {
+            throw "WSL did not shut down, even after force-stopping its service. Restart Windows, then run the compaction again."
+        }
+    }
+    if ($r.ExitCode -ne 0) {
+        throw "wsl --shutdown failed (exit code $($r.ExitCode)): $($r.Output -join ' '). Compaction cancelled."
     }
     Start-Sleep -Seconds 5
-    Write-Step wsl-shutdown done
+    if ($forced) { Write-Step wsl-shutdown done "WSL was force-stopped after wsl --shutdown hung" }
+    else { Write-Step wsl-shutdown done }
 
     # 5. Make sure nothing holds the VHDX (previous failures were sharing
     # violations). Detach a stale DiskPart attachment if needed.

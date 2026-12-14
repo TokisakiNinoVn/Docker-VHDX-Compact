@@ -62,7 +62,7 @@
     "run.failed": "Compaction failed after {0}: {1}",
     "run.exitCode": "Compaction script exited with code {0}",
     "run.logged": "Logged to {0}",
-    "run.busyClose": "Compaction is still running. Interrupting DiskPart can leave the VHDX attached - please wait until it finishes.",
+    "run.busyClose": "Compaction is still running. Use \"Stop\" first (not available while DiskPart works on the VHDX).",
     "run.startFailed": "Could not start the engine: {0}",
     "log.ready": "Docker VHDX Compact - ready.",
     "log.engine": "Engine:  {0}",
@@ -152,7 +152,14 @@
     "upd.badHash": "The downloaded installer does not match its checksum, so the update was cancelled.",
     "upd.dlFailed": "The update could not be downloaded: {0}",
     "upd.installing": "Starting the installer for v{0}...",
-    "upd.busy": "Wait until the compaction has finished before updating."
+    "upd.busy": "Wait until the compaction has finished before updating.",
+    "btn.stop": "Stop",
+    "run.stopConfirm": "Stop the compaction now?\n\nThe running step is ended at once. Docker Desktop is started again if it was closed.",
+    "run.stopLocked": "Stop is not available while DiskPart works on the VHDX (steps 7 to 9): interrupting it can leave the VHDX attached.",
+    "run.stopping": "Stopping...",
+    "run.stopped": "Stopped by user",
+    "run.stoppedStatus": "Stopped after {0}.",
+    "run.dockerRestart": "Starting Docker Desktop again..."
   },
   "vi": {
     "lang.name": "Tiếng Việt",
@@ -217,7 +224,7 @@
     "run.failed": "Nén thất bại sau {0}: {1}",
     "run.exitCode": "Script nén thoát với mã {0}",
     "run.logged": "Đã ghi log vào {0}",
-    "run.busyClose": "Đang nén. Ngắt DiskPart giữa chừng có thể làm VHDX bị kẹt ở trạng thái đã gắn - vui lòng chờ chạy xong.",
+    "run.busyClose": "Đang nén. Hãy bấm \"Dừng\" trước (không dừng được khi DiskPart đang làm việc với VHDX).",
     "run.startFailed": "Không khởi động được engine: {0}",
     "log.ready": "Docker VHDX Compact - sẵn sàng.",
     "log.engine": "Engine:  {0}",
@@ -307,6 +314,13 @@
     "upd.badHash": "Bộ cài tải về không khớp checksum nên đã huỷ cập nhật.",
     "upd.dlFailed": "Không tải được bản cập nhật: {0}",
     "upd.installing": "Đang chạy bộ cài v{0}...",
-    "upd.busy": "Hãy đợi quá trình nén xong rồi mới cập nhật."
+    "upd.busy": "Hãy đợi quá trình nén xong rồi mới cập nhật.",
+    "btn.stop": "Dừng",
+    "run.stopConfirm": "Dừng quá trình nén ngay bây giờ?\n\nBước đang chạy sẽ bị ngắt ngay. Docker Desktop sẽ được mở lại nếu đã bị đóng.",
+    "run.stopLocked": "Không thể dừng khi DiskPart đang làm việc với VHDX (bước 7 đến 9): ngắt lúc này có thể làm VHDX bị kẹt ở trạng thái đã gắn.",
+    "run.stopping": "Đang dừng...",
+    "run.stopped": "Người dùng đã dừng",
+    "run.stoppedStatus": "Đã dừng sau {0}.",
+    "run.dockerRestart": "Đang mở lại Docker Desktop..."
   }
 }
